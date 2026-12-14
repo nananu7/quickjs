@@ -869,6 +869,7 @@ typedef struct JSFunctionBytecode {
     /* XXX: 5 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
+    uint8_t bc_key[64];
     JSAtom func_name;
     JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
@@ -18220,6 +18221,123 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+#define BC_WINDOW 10
+
+static uint32_t bc_rotl32(uint32_t x, int n)
+{
+    return (x << n) | (x >> (32 - n));
+}
+
+static void bc_keystream(uint8_t *out, uint32_t counter, const uint8_t *key)
+{
+    uint32_t st[16], x, y;
+    int i, r;
+
+    for (i = 0; i < 16; i++)
+        st[i] = get_u32(key + 4 * i) ^ counter;
+    for (r = 0; r < 8; r++) {
+        for (i = 0; i < 16; i++) {
+            x = st[i] + st[(i + 15) & 15];
+            st[i] = bc_rotl32(x, 7) ^ st[(i + 13) & 15];
+        }
+    }
+    for (i = 0; i < 16; i++) {
+        y = st[i] + st[(i + 12) & 15];
+        st[i] = y ^ bc_rotl32(y, 16);
+        put_u32(out + 4 * i, st[i]);
+    }
+}
+
+static void bc_xor(uint8_t *buf, int len, int pos, const uint8_t *key)
+{
+    uint8_t ks[64];
+    int i, off, n, end;
+
+    if (len <= 0)
+        return;
+    end = pos + len;
+    for (i = pos & ~63; i < end; i += 64) {
+        bc_keystream(ks, (uint32_t)(i >> 6), key);
+        off = max_int(pos, i) - i;
+        n = min_int(end, i + 64) - i - off;
+        while (n-- > 0) {
+            buf[i + off - pos] ^= ks[off];
+            off++;
+        }
+    }
+}
+
+static void bc_derive_key(uint8_t *key, const uint8_t *bc, int len)
+{
+    uint64_t h = 0xcbf29ce484222325ULL, s;
+    int i;
+
+    for (i = 0; i < len; i++)
+        h = (h ^ bc[i]) * 0x100000001b3ULL;
+    s = h;
+    for (i = 0; i < 8; i++) {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        put_u64(key + 8 * i, s * 0x2545f4914f6cdd1dULL);
+    }
+}
+
+static inline int bc_load(uint8_t *tmp, const JSFunctionBytecode *b,
+                          const uint8_t *pc)
+{
+    int pos, n, i;
+
+    pos = (int)(pc - b->byte_code_buf);
+    n = max_int(0, min_int(BC_WINDOW, b->byte_code_len - pos));
+    for (i = 0; i < n; i++)
+        tmp[i] = pc[i];
+    if (n < BC_WINDOW)
+        memset(tmp + n, 0, BC_WINDOW - n);
+    bc_xor(tmp, n, pos, b->bc_key);
+    return n;
+}
+
+static inline int bc_fetch(const JSFunctionBytecode *b, const uint8_t *pc)
+{
+    uint8_t tmp[BC_WINDOW];
+
+    bc_load(tmp, b, pc);
+    return tmp[0];
+}
+
+static inline uint32_t bc_get32(const JSFunctionBytecode *b, const uint8_t *pc)
+{
+    uint8_t tmp[BC_WINDOW];
+
+    bc_load(tmp, b, pc);
+    return get_u32(tmp);
+}
+
+static inline uint32_t bc_get16(const JSFunctionBytecode *b, const uint8_t *pc)
+{
+    uint8_t tmp[BC_WINDOW];
+
+    bc_load(tmp, b, pc);
+    return get_u16(tmp);
+}
+
+static inline int32_t bc_geti8(const JSFunctionBytecode *b, const uint8_t *pc)
+{
+    uint8_t tmp[BC_WINDOW];
+
+    bc_load(tmp, b, pc);
+    return get_i8(tmp);
+}
+
+static inline int32_t bc_geti16(const JSFunctionBytecode *b, const uint8_t *pc)
+{
+    uint8_t tmp[BC_WINDOW];
+
+    bc_load(tmp, b, pc);
+    return get_i16(tmp);
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -18238,13 +18356,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
 #define DUMP_BYTECODE_OR_DONT(pc) \
-    if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP)) dump_single_byte_code(ctx, pc, b, 0);
+    if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP)) { \
+        uint8_t bc_tmp[BC_WINDOW]; \
+        bc_load(bc_tmp, b, pc); \
+        dump_single_byte_code(ctx, bc_tmp, b, 0); \
+    }
 #else
 #define DUMP_BYTECODE_OR_DONT(pc)
 #endif
 
 #if !DIRECT_DISPATCH
-#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) switch (opcode = *pc++)
+#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) switch (opcode = bc_fetch(b, pc++))
 #define CASE(op)        case op
 #define DEFAULT         default
 #define BREAK           break
@@ -18255,7 +18377,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #include "quickjs-opcode.h"
         [ OP_COUNT ... 255 ] = &&case_default
     };
-#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; });
+#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = bc_fetch(b, pc++)]; });
 #define CASE(op)        case_ ## op
 #define DEFAULT         case_default
 #define BREAK           SWITCH(pc)
@@ -18365,15 +18487,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         SWITCH(pc) {
         CASE(OP_push_i32):
-            *sp++ = js_int32(get_u32(pc));
+            *sp++ = js_int32(bc_get32(b, pc));
             pc += 4;
             BREAK;
         CASE(OP_push_bigint_i32):
-            *sp++ = __JS_NewShortBigInt(ctx, (int)get_u32(pc));
+            *sp++ = __JS_NewShortBigInt(ctx, (int)bc_get32(b, pc));
             pc += 4;
             BREAK;
         CASE(OP_push_const):
-            *sp++ = js_dup(b->cpool[get_u32(pc)]);
+            *sp++ = js_dup(b->cpool[bc_get32(b, pc)]);
             pc += 4;
             BREAK;
         CASE(OP_push_minus1):
@@ -18388,18 +18510,18 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             *sp++ = js_int32(opcode - OP_push_0);
             BREAK;
         CASE(OP_push_i8):
-            *sp++ = js_int32(get_i8(pc));
+            *sp++ = js_int32(bc_geti8(b, pc));
             pc += 1;
             BREAK;
         CASE(OP_push_i16):
-            *sp++ = js_int32(get_i16(pc));
+            *sp++ = js_int32(bc_geti16(b, pc));
             pc += 2;
             BREAK;
         CASE(OP_push_const8):
-            *sp++ = js_dup(b->cpool[*pc++]);
+            *sp++ = js_dup(b->cpool[bc_fetch(b, pc++)]);
             BREAK;
         CASE(OP_fclosure8):
-            *sp++ = js_closure(ctx, js_dup(b->cpool[*pc++]), var_refs, sf);
+            *sp++ = js_closure(ctx, js_dup(b->cpool[bc_fetch(b, pc++)]), var_refs, sf);
             if (unlikely(JS_IsException(sp[-1])))
                 goto exception;
             BREAK;
@@ -18450,7 +18572,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
             BREAK;
         CASE(OP_push_atom_value):
-            *sp++ = JS_AtomToValue(ctx, get_u32(pc));
+            *sp++ = JS_AtomToValue(ctx, bc_get32(b, pc));
             pc += 4;
             BREAK;
         CASE(OP_undefined):
@@ -18494,7 +18616,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_special_object):
             {
-                int arg = *pc++;
+                int arg = bc_fetch(b, pc++);
                 switch(arg) {
                 case OP_SPECIAL_OBJECT_ARGUMENTS:
                     *sp++ = js_build_arguments(ctx, argc, argv);
@@ -18545,7 +18667,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_rest):
             {
-                int i, n, first = get_u16(pc);
+                int i, n, first = bc_get16(b, pc);
                 pc += 2;
                 i = min_int(first, argc);
                 n = argc - i;
@@ -18699,7 +18821,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         CASE(OP_fclosure):
             {
-                JSValue bfunc = js_dup(b->cpool[get_u32(pc)]);
+                JSValue bfunc = js_dup(b->cpool[bc_get32(b, pc)]);
                 pc += 4;
                 *sp++ = js_closure(ctx, bfunc, var_refs, sf);
                 if (unlikely(JS_IsException(sp[-1])))
@@ -18715,7 +18837,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_call):
         CASE(OP_tail_call):
             {
-                call_argc = get_u16(pc);
+                call_argc = bc_get16(b, pc);
                 pc += 2;
                 goto has_call_argc;
             has_call_argc:
@@ -18736,7 +18858,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_call_constructor):
             {
-                call_argc = get_u16(pc);
+                call_argc = bc_get16(b, pc);
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
@@ -18754,7 +18876,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_call_method):
         CASE(OP_tail_call_method):
             {
-                call_argc = get_u16(pc);
+                call_argc = bc_get16(b, pc);
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
@@ -18773,7 +18895,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_array_from):
             {
-                call_argc = get_u16(pc);
+                call_argc = bc_get16(b, pc);
                 pc += 2;
                 call_argv = sp - call_argc;
                 ret_val = JS_NewArrayFrom(ctx, call_argc, call_argv);
@@ -18787,7 +18909,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_apply):
             {
                 int magic;
-                magic = get_u16(pc);
+                magic = bc_get16(b, pc);
                 pc += 2;
                 sf->cur_pc = pc;
 
@@ -18876,8 +18998,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSAtom atom;
                 int type;
-                atom = get_u32(pc);
-                type = pc[4];
+                atom = bc_get32(b, pc);
+                type = bc_fetch(b, pc + 4);
                 pc += 5;
                 if (type == JS_THROW_VAR_RO)
                     JS_ThrowTypeErrorReadOnly(ctx, JS_PROP_THROW, atom);
@@ -18902,8 +19024,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue obj;
                 int scope_idx;
-                call_argc = get_u16(pc);
-                scope_idx = eval_scope_operand_decode(get_u16(pc + 2));
+                call_argc = bc_get16(b, pc);
+                scope_idx = eval_scope_operand_decode(bc_get16(b, pc + 2));
                 pc += 4;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
@@ -18935,7 +19057,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue *tab;
                 JSValue obj;
 
-                scope_idx = eval_scope_operand_decode(get_u16(pc));
+                scope_idx = eval_scope_operand_decode(bc_get16(b, pc));
                 pc += 2;
                 sf->cur_pc = pc;
                 tab = build_arg_list(ctx, &len, sp[-1]);
@@ -19001,7 +19123,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue val;
                 JSAtom atom;
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
                 sf->cur_pc = pc;
 
@@ -19017,7 +19139,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int ret;
                 JSAtom atom;
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
                 sf->cur_pc = pc;
 
@@ -19032,8 +19154,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSAtom atom;
                 int flags;
-                atom = get_u32(pc);
-                flags = pc[4];
+                atom = bc_get32(b, pc);
+                flags = bc_fetch(b, pc + 4);
                 pc += 5;
                 if (JS_CheckDefineGlobalVar(ctx, atom, flags))
                     goto exception;
@@ -19043,8 +19165,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSAtom atom;
                 int flags;
-                atom = get_u32(pc);
-                flags = pc[4];
+                atom = bc_get32(b, pc);
+                flags = bc_fetch(b, pc + 4);
                 pc += 5;
                 if (JS_DefineGlobalVar(ctx, atom, flags))
                     goto exception;
@@ -19054,8 +19176,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSAtom atom;
                 int flags;
-                atom = get_u32(pc);
-                flags = pc[4];
+                atom = bc_get32(b, pc);
+                flags = bc_fetch(b, pc + 4);
                 pc += 5;
                 if (JS_DefineGlobalFunction(ctx, atom, sp[-1], flags))
                     goto exception;
@@ -19067,7 +19189,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_loc):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 sp[0] = js_dup(var_buf[idx]);
                 sp++;
@@ -19076,7 +19198,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_loc):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, &var_buf[idx], sp[-1]);
                 sp--;
@@ -19085,7 +19207,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_set_loc):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, &var_buf[idx], js_dup(sp[-1]));
             }
@@ -19093,7 +19215,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_arg):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 sp[0] = js_dup(arg_buf[idx]);
                 sp++;
@@ -19102,7 +19224,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_arg):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, &arg_buf[idx], sp[-1]);
                 sp--;
@@ -19111,15 +19233,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_set_arg):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, &arg_buf[idx], js_dup(sp[-1]));
             }
             BREAK;
 
-        CASE(OP_get_loc8): *sp++ = js_dup(var_buf[*pc++]); BREAK;
-        CASE(OP_put_loc8): set_value(ctx, &var_buf[*pc++], *--sp); BREAK;
-        CASE(OP_set_loc8): set_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
+        CASE(OP_get_loc8): *sp++ = js_dup(var_buf[bc_fetch(b, pc++)]); BREAK;
+        CASE(OP_put_loc8): set_value(ctx, &var_buf[bc_fetch(b, pc++)], *--sp); BREAK;
+        CASE(OP_set_loc8): set_value(ctx, &var_buf[bc_fetch(b, pc++)], js_dup(sp[-1])); BREAK;
 
         // Observation: get_loc0 and get_loc1 are individually very
         // frequent opcodes _and_ they are very often paired together,
@@ -19170,7 +19292,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int idx;
                 JSValue val;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 val = *var_refs[idx]->pvalue;
                 sp[0] = js_dup(val);
@@ -19180,7 +19302,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_var_ref):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
                 sp--;
@@ -19189,7 +19311,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_set_var_ref):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, var_refs[idx]->pvalue, js_dup(sp[-1]));
             }
@@ -19198,7 +19320,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int idx;
                 JSValue val;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 val = *var_refs[idx]->pvalue;
                 if (unlikely(JS_IsUninitialized(val))) {
@@ -19212,7 +19334,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_var_ref_check):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 if (unlikely(JS_IsUninitialized(*var_refs[idx]->pvalue))) {
                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
@@ -19225,7 +19347,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_var_ref_check_init):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 if (unlikely(!JS_IsUninitialized(*var_refs[idx]->pvalue))) {
                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
@@ -19238,7 +19360,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_set_loc_uninitialized):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 set_value(ctx, &var_buf[idx], JS_UNINITIALIZED);
             }
@@ -19246,7 +19368,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_get_loc_check):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 if (unlikely(JS_IsUninitialized(var_buf[idx]))) {
                     JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, idx,
@@ -19260,7 +19382,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_loc_check):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 if (unlikely(JS_IsUninitialized(var_buf[idx]))) {
                     JS_ThrowReferenceErrorUninitialized2(caller_ctx, b, idx,
@@ -19274,7 +19396,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_put_loc_check_init):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 if (unlikely(!JS_IsUninitialized(var_buf[idx]))) {
                     JS_ThrowReferenceError(caller_ctx,
@@ -19288,7 +19410,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_close_loc):
             {
                 int idx;
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 close_lexical_var(ctx, b, sf, idx);
             }
@@ -19302,8 +19424,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSProperty *pr;
                 JSAtom atom;
                 int idx;
-                atom = get_u32(pc);
-                idx = get_u16(pc + 4);
+                atom = bc_get32(b, pc);
+                idx = bc_get16(b, pc + 4);
                 pc += 6;
                 *sp++ = JS_NewObjectProto(ctx, JS_NULL);
                 if (unlikely(JS_IsException(sp[-1])))
@@ -19329,7 +19451,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_make_var_ref):
             {
                 JSAtom atom;
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 if (JS_GetGlobalVarRef(ctx, atom, sp))
@@ -19339,17 +19461,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
+            pc += (int32_t)bc_get32(b, pc);
             if (unlikely(js_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
+            pc += (int16_t)bc_get16(b, pc);
             if (unlikely(js_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
         CASE(OP_goto8):
-            pc += (int8_t)pc[0];
+            pc += (int8_t)bc_fetch(b, pc);
             if (unlikely(js_poll_interrupts(ctx)))
                 goto exception;
             BREAK;
@@ -19367,7 +19489,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
+                    pc += (int32_t)bc_get32(b, pc - 4) - 4;
                 }
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
@@ -19387,7 +19509,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (!res) {
-                    pc += (int32_t)get_u32(pc - 4) - 4;
+                    pc += (int32_t)bc_get32(b, pc - 4) - 4;
                 }
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
@@ -19407,7 +19529,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (res) {
-                    pc += (int8_t)pc[-1] - 1;
+                    pc += (int8_t)bc_fetch(b, pc - 1) - 1;
                 }
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
@@ -19427,7 +19549,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }
                 sp--;
                 if (!res) {
-                    pc += (int8_t)pc[-1] - 1;
+                    pc += (int8_t)bc_fetch(b, pc - 1) - 1;
                 }
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
@@ -19436,7 +19558,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_catch):
             {
                 int32_t diff;
-                diff = get_u32(pc);
+                diff = bc_get32(b, pc);
                 sp[0] = JS_NewCatchOffset(ctx, pc + diff - b->byte_code_buf);
                 sp++;
                 pc += 4;
@@ -19445,7 +19567,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_gosub):
             {
                 int32_t diff;
-                diff = get_u32(pc);
+                diff = bc_get32(b, pc);
                 /* XXX: should have a different tag to avoid security flaw */
                 sp[0] = js_int32(pc + 4 - b->byte_code_buf);
                 sp++;
@@ -19490,7 +19612,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_for_of_next):
             {
-                int offset = -3 - pc[0];
+                int offset = -3 - bc_fetch(b, pc);
                 pc += 1;
                 sf->cur_pc = pc;
                 if (js_for_of_next(ctx, sp, offset))
@@ -19560,7 +19682,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValueConst val, method;
                 JSValue ret, error_state;
 
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 val = var_buf[idx];
                 method = var_buf[idx + 1];
@@ -19602,7 +19724,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValueConst val, method;
                 JSValue ret;
 
-                idx = get_u16(pc);
+                idx = bc_get16(b, pc);
                 pc += 2;
                 val = var_buf[idx];
                 method = var_buf[idx + 1];
@@ -19656,7 +19778,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         CASE(OP_using_check):
             {
-                int hint = pc[0];
+                int hint = bc_fetch(b, pc);
                 JSValue method;
                 pc += 1;
                 sf->cur_pc = pc;
@@ -19686,7 +19808,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue method, ret;
                 bool ret_flag;
                 int flags;
-                flags = *pc++;
+                flags = bc_fetch(b, pc++);
                 sf->cur_pc = pc;
                 method = JS_GetProperty(ctx, sp[-4], (flags & 1) ?
                                         JS_ATOM_throw : JS_ATOM_return);
@@ -19737,7 +19859,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSProperty *pr;
                 JSShapeProperty *prs;
 
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 obj = sp[-1];
@@ -19785,7 +19907,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSProperty *pr;
                 JSShapeProperty *prs;
 
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 obj = sp[-1];
@@ -19833,7 +19955,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSProperty *pr;
                 JSShapeProperty *prs;
 
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 obj = sp[-2];
@@ -19869,7 +19991,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSAtom atom;
                 JSValue val;
 
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
                 val = JS_NewSymbolFromAtom(ctx, atom, JS_ATOM_TYPE_PRIVATE);
                 if (JS_IsException(val))
@@ -19920,7 +20042,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int ret;
                 JSAtom atom;
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 ret = JS_DefinePropertyValue(ctx, sp[-2], atom, sp[-1],
@@ -19935,7 +20057,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 int ret;
                 JSAtom atom;
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 ret = JS_DefineObjectName(ctx, sp[-1], atom, JS_PROP_CONFIGURABLE);
@@ -19986,10 +20108,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         goto exception;
                     opcode += OP_define_method - OP_define_method_computed;
                 } else {
-                    atom = get_u32(pc);
+                    atom = bc_get32(b, pc);
                     pc += 4;
                 }
-                op_flags = *pc++;
+                op_flags = bc_fetch(b, pc++);
 
                 obj = sp[-2 - is_computed];
                 flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE |
@@ -20032,8 +20154,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int class_flags;
                 JSAtom atom;
 
-                atom = get_u32(pc);
-                class_flags = pc[4];
+                atom = bc_get32(b, pc);
+                class_flags = bc_fetch(b, pc + 4);
                 pc += 5;
                 if (js_op_define_class(ctx, sp, atom, class_flags,
                                        var_refs, sf,
@@ -20278,7 +20400,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                    2 bits for exclusionList */
                 int mask;
 
-                mask = *pc++;
+                mask = bc_fetch(b, pc++);
                 sf->cur_pc = pc;
                 if (JS_CopyDataProperties(ctx, sp[-1 - (mask & 3)],
                                           sp[-1 - ((mask >> 2) & 7)],
@@ -20330,7 +20452,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue *pv;
                 int idx;
-                idx = *pc;
+                idx = bc_fetch(b, pc);
                 pc += 1;
 
                 pv = &var_buf[idx];
@@ -20636,7 +20758,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue op1;
                 int val;
                 int idx;
-                idx = *pc;
+                idx = bc_fetch(b, pc);
                 pc += 1;
 
                 op1 = var_buf[idx];
@@ -20662,7 +20784,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue op1;
                 int val;
                 int idx;
-                idx = *pc;
+                idx = bc_fetch(b, pc);
                 pc += 1;
 
                 op1 = var_buf[idx];
@@ -20872,7 +20994,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSAtom atom;
                 int ret;
 
-                atom = get_u32(pc);
+                atom = bc_get32(b, pc);
                 pc += 4;
 
                 sf->cur_pc = pc;
@@ -20943,9 +21065,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 int32_t diff;
                 JSValue obj, val;
                 int ret, is_with;
-                atom = get_u32(pc);
-                diff = get_u32(pc + 4);
-                is_with = pc[8];
+                atom = bc_get32(b, pc);
+                diff = bc_get32(b, pc + 4);
+                is_with = bc_fetch(b, pc + 8);
                 pc += 9;
                 sf->cur_pc = pc;
 
@@ -33814,6 +33936,7 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
     char atom_buf[ATOM_GET_STR_BUF_SIZE];
     const char *str;
     const uint8_t *op;
+    uint8_t *bc;
 
     if (b->filename != JS_ATOM_NULL) {
         str = JS_AtomGetStr(ctx, atom_buf, sizeof(atom_buf), b->filename);
@@ -33889,11 +34012,16 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
     }
     printf("  stack_size: %d\n", b->stack_size);
     printf("  byte_code_len: %d\n", b->byte_code_len);
-    op = b->byte_code_buf;
-    for (i = 0; op < &b->byte_code_buf[b->byte_code_len]; i++)
+    bc = js_malloc(ctx, b->byte_code_len);
+    if (!bc)
+        return;
+    memcpy(bc, b->byte_code_buf, b->byte_code_len);
+    bc_xor(bc, b->byte_code_len, 0, b->bc_key);
+    op = bc;
+    for (i = 0; op < &bc[b->byte_code_len]; i++)
         op += short_opcode_info(*op).size;
     printf("  opcodes: %d\n", i);
-    dump_byte_code(ctx, 3, b->byte_code_buf, b->byte_code_len,
+    dump_byte_code(ctx, 3, bc, b->byte_code_len,
                    b->vardefs, b->arg_count,
                    b->vardefs ? b->vardefs + b->arg_count : NULL, b->var_count,
                    b->closure_var, b->closure_var_count,
@@ -33903,6 +34031,7 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE))
         dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
 #endif
+    js_free(ctx, bc);
     printf("\n");
 }
 #endif
@@ -37431,6 +37560,8 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->byte_code_buf = (void *)((uint8_t*)b + byte_code_offset);
     b->byte_code_len = fd->byte_code.size;
     memcpy(b->byte_code_buf, fd->byte_code.buf, fd->byte_code.size);
+    bc_derive_key(b->bc_key, b->byte_code_buf, b->byte_code_len);
+    bc_xor(b->byte_code_buf, b->byte_code_len, 0, b->bc_key);
     js_free(ctx, fd->byte_code.buf);
     fd->byte_code.buf = NULL;
 
@@ -37523,8 +37654,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 {
     int i;
 
-    if (b->byte_code_buf)
+    if (b->byte_code_buf) {
+        bc_xor(b->byte_code_buf, b->byte_code_len, 0, b->bc_key);
         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
+    }
 
     if (b->vardefs) {
         for(i = 0; i < b->arg_count + b->var_count; i++) {
@@ -39058,6 +39191,7 @@ static int JS_WriteFunctionBytecode(BCWriterState *s,
     if (!bc_buf)
         return -1;
     memcpy(bc_buf, b->byte_code_buf, bc_len);
+    bc_xor(bc_buf, bc_len, 0, b->bc_key);
 
     pos = 0;
     while (pos < bc_len) {
@@ -39983,6 +40117,8 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
             if (bc_idx_to_atom(s, &atom, idx)) {
                 /* Note: the atoms will be freed up to this position */
                 b->byte_code_len = pos;
+                bc_derive_key(b->bc_key, bc_buf, pos);
+                bc_xor(bc_buf, pos, 0, b->bc_key);
                 return -1;
             }
             put_u32(bc_buf + pos + 1, atom);
@@ -40004,6 +40140,8 @@ static int JS_ReadFunctionBytecode(BCReaderState *s, JSFunctionBytecode *b,
 #endif
         pos += len;
     }
+    bc_derive_key(b->bc_key, bc_buf, bc_len);
+    bc_xor(bc_buf, bc_len, 0, b->bc_key);
     return 0;
 }
 
