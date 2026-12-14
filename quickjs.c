@@ -870,6 +870,10 @@ typedef struct JSFunctionBytecode {
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     uint8_t bc_key[64];
+    /* one-entry keystream block cache for the interpreter */
+    uint32_t bc_ks_counter;
+    uint8_t bc_ks_valid;
+    uint8_t bc_ks[64];
     JSAtom func_name;
     JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
@@ -18222,6 +18226,7 @@ static bool needs_backtrace(JSValue exc)
 }
 
 #define BC_WINDOW 10
+#define BC_BLOCK 64
 
 static uint32_t bc_rotl32(uint32_t x, int n)
 {
@@ -18248,18 +18253,44 @@ static void bc_keystream(uint8_t *out, uint32_t counter, const uint8_t *key)
     }
 }
 
+/* one-entry keystream block cache, stored in the function bytecode */
+static void bc_xor_cached(uint8_t *buf, int len, int pos,
+                          const JSFunctionBytecode *b)
+{
+    int i, off, n, end;
+    JSFunctionBytecode *fb = (JSFunctionBytecode *)b; /* cache fields only */
+
+    if (len <= 0)
+        return;
+    end = pos + len;
+    for (i = pos & ~(BC_BLOCK - 1); i < end; i += BC_BLOCK) {
+        uint32_t counter = (uint32_t)(i >> 6);
+        if (!fb->bc_ks_valid || fb->bc_ks_counter != counter) {
+            bc_keystream(fb->bc_ks, counter, b->bc_key);
+            fb->bc_ks_counter = counter;
+            fb->bc_ks_valid = 1;
+        }
+        off = max_int(pos, i) - i;
+        n = min_int(end, i + BC_BLOCK) - i - off;
+        while (n-- > 0) {
+            buf[i + off - pos] ^= fb->bc_ks[off];
+            off++;
+        }
+    }
+}
+
 static void bc_xor(uint8_t *buf, int len, int pos, const uint8_t *key)
 {
-    uint8_t ks[64];
+    uint8_t ks[BC_BLOCK];
     int i, off, n, end;
 
     if (len <= 0)
         return;
     end = pos + len;
-    for (i = pos & ~63; i < end; i += 64) {
+    for (i = pos & ~(BC_BLOCK - 1); i < end; i += BC_BLOCK) {
         bc_keystream(ks, (uint32_t)(i >> 6), key);
         off = max_int(pos, i) - i;
-        n = min_int(end, i + 64) - i - off;
+        n = min_int(end, i + BC_BLOCK) - i - off;
         while (n-- > 0) {
             buf[i + off - pos] ^= ks[off];
             off++;
@@ -18283,26 +18314,25 @@ static void bc_derive_key(uint8_t *key, const uint8_t *bc, int len)
     }
 }
 
-static inline int bc_load(uint8_t *tmp, const JSFunctionBytecode *b,
-                          const uint8_t *pc)
+static inline void bc_load(uint8_t *tmp, const JSFunctionBytecode *b,
+                           const uint8_t *pc, int width)
 {
     int pos, n, i;
 
     pos = (int)(pc - b->byte_code_buf);
-    n = max_int(0, min_int(BC_WINDOW, b->byte_code_len - pos));
+    n = max_int(0, min_int(width, b->byte_code_len - pos));
     for (i = 0; i < n; i++)
         tmp[i] = pc[i];
-    if (n < BC_WINDOW)
-        memset(tmp + n, 0, BC_WINDOW - n);
-    bc_xor(tmp, n, pos, b->bc_key);
-    return n;
+    for (; i < width; i++)
+        tmp[i] = 0;
+    bc_xor_cached(tmp, n, pos, b);
 }
 
 static inline int bc_fetch(const JSFunctionBytecode *b, const uint8_t *pc)
 {
     uint8_t tmp[BC_WINDOW];
 
-    bc_load(tmp, b, pc);
+    bc_load(tmp, b, pc, 1);
     return tmp[0];
 }
 
@@ -18310,7 +18340,7 @@ static inline uint32_t bc_get32(const JSFunctionBytecode *b, const uint8_t *pc)
 {
     uint8_t tmp[BC_WINDOW];
 
-    bc_load(tmp, b, pc);
+    bc_load(tmp, b, pc, 4);
     return get_u32(tmp);
 }
 
@@ -18318,7 +18348,7 @@ static inline uint32_t bc_get16(const JSFunctionBytecode *b, const uint8_t *pc)
 {
     uint8_t tmp[BC_WINDOW];
 
-    bc_load(tmp, b, pc);
+    bc_load(tmp, b, pc, 2);
     return get_u16(tmp);
 }
 
@@ -18326,7 +18356,7 @@ static inline int32_t bc_geti8(const JSFunctionBytecode *b, const uint8_t *pc)
 {
     uint8_t tmp[BC_WINDOW];
 
-    bc_load(tmp, b, pc);
+    bc_load(tmp, b, pc, 1);
     return get_i8(tmp);
 }
 
@@ -18334,7 +18364,7 @@ static inline int32_t bc_geti16(const JSFunctionBytecode *b, const uint8_t *pc)
 {
     uint8_t tmp[BC_WINDOW];
 
-    bc_load(tmp, b, pc);
+    bc_load(tmp, b, pc, 2);
     return get_i16(tmp);
 }
 
@@ -18358,7 +18388,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #define DUMP_BYTECODE_OR_DONT(pc) \
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP)) { \
         uint8_t bc_tmp[BC_WINDOW]; \
-        bc_load(bc_tmp, b, pc); \
+        bc_load(bc_tmp, b, pc, BC_WINDOW); \
         dump_single_byte_code(ctx, bc_tmp, b, 0); \
     }
 #else
