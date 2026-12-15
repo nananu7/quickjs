@@ -18253,8 +18253,10 @@ static void bc_keystream(uint8_t *out, uint32_t counter, const uint8_t *key)
     }
 }
 
-/* one-entry keystream block cache, stored in the function bytecode */
-static void bc_xor_cached(uint8_t *buf, int len, int pos,
+/* one-entry keystream block cache, stored in the function bytecode.
+   no_inline: inlined at every opcode fetch site it grows the
+   JS_CallInternal frame until the wasm call stack runs out first. */
+static no_inline void bc_xor_cached(uint8_t *buf, int len, int pos,
                           const JSFunctionBytecode *b)
 {
     int i, off, n, end;
