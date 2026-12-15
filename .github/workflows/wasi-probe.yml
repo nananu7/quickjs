@@ -21,41 +21,31 @@ jobs:
         run: |
           cmake -B build -DCMAKE_TOOLCHAIN_FILE=/opt/wasi-sdk/share/cmake/wasi-sdk.cmake -DQJS_BUILD_WERROR=ON
           make -C build qjs_exe
+      - name: build new noinline
+        run: |
+          git worktree add ni bd88e20
+          sed -i 's/^static void bc_xor_cached/static no_inline void bc_xor_cached/' ni/quickjs.c
+          grep -n "bc_xor_cached" ni/quickjs.c | head -2
+          cmake -B ni/build -S ni -DCMAKE_TOOLCHAIN_FILE=/opt/wasi-sdk/share/cmake/wasi-sdk.cmake -DQJS_BUILD_WERROR=ON
+          make -C ni/build qjs_exe
       - name: build old
         run: |
           git worktree add old dc480ca
           cmake -B old/build -S old -DCMAKE_TOOLCHAIN_FILE=/opt/wasi-sdk/share/cmake/wasi-sdk.cmake -DQJS_BUILD_WERROR=ON
           make -C old/build qjs_exe
-      - name: options
-        run: |
-          wasmtime --version
-          wasmtime run --help | grep -i "stack" || true
-      - name: args sweep at 64K
+      - name: threshold sweep
         run: |
           set +e
-          for n in 16 64 256 1024 4096; do
-            sed "s/Array(1024)/Array($n)/" tests/wasi-stack-limit.js > probe-$n.js
-          done
-          for b in build/qjs old/build/qjs; do
-            echo "##### $b"
-            for n in 16 64 256 1024 4096; do
-              wasmtime run --dir . $b --stack-size 64K probe-$n.js >/dev/null 2>&1
-              echo "args=$n stack=64K exit=$?"
+          sed "s/Array(1024)/Array(16)/" tests/wasi-stack-limit.js > probe-16.js
+          for b in build/qjs ni/build/qjs old/build/qjs; do
+            echo "##### $b args16 stack64K"
+            for ms in 524288 655360 786432 917504 1048576 1572864 2097152; do
+              wasmtime run -W max-wasm-stack=$ms --dir . $b --stack-size 64K probe-16.js >/dev/null 2>&1
+              echo "  max-wasm-stack=$ms exit=$?"
             done
-          done
-      - name: wasm stack sweep
-        run: |
-          set +e
-          for b in build/qjs old/build/qjs; do
-            echo "##### $b"
-            for ms in 524288 1048576 2097152 4194304; do
-              wasmtime run -W max-wasm-stack=$ms --dir . $b --stack-size 64K tests/wasi-stack-limit.js >/dev/null 2>&1
-              echo "max-wasm-stack=$ms stack64K exit=$?"
+            echo "##### $b default test"
+            for ms in 524288 655360 786432 917504 1048576 1572864 2097152; do
+              wasmtime run -W max-wasm-stack=$ms --dir . $b tests/wasi-stack-limit.js >/dev/null 2>&1
+              echo "  max-wasm-stack=$ms exit=$?"
             done
-            wasmtime run --dir . $b --stack-size 64K tests/wasi-stack-limit.js >/dev/null 2>&1
-            echo "default max-wasm-stack stack64K exit=$?"
-            wasmtime run --dir . $b --stack-size 256K tests/wasi-stack-limit.js >/dev/null 2>&1
-            echo "default max-wasm-stack stack256K exit=$?"
-            wasmtime run --dir . $b tests/wasi-stack-limit.js >/dev/null 2>&1
-            echo "default max-wasm-stack default stack exit=$?"
           done
